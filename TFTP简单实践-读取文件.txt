@@ -1,0 +1,134 @@
+###TFTP简单实践-读取文件
+1、流程介绍
+其实很简单，只有按照之前之前学的协议，把对应的数据按指定格式包装好，然后通过socket udp发送到服务器的69端口即可。
+
+- 首先创建一个udp的socket 端口号69，服务器ip是TFTP服务器的ip
+- 然后我们要向服务器发起一个读取请求，按照协议格式：01（两个字节的读取操作码）+ filename (要读取的文件名 并以'\0'结尾) + mode(读取文件的模式 并以'\0'结尾)  
+	然后通过socket 的sendto 以udp协议发送过去
+- 再其次，就要准备接收服务器读取文件的数据了，因为TFTP数据包都是固定大小512，所以只需要定义一个512+4字节头 的char 数组，然后调用recvfrom 接收数据  
+	并对接收的数据进行判断，只接收类型是DATA的数据。在判断它的block号是否正确，不正确就重传。当每次接收了一个数据后，都需要给服务器发送一个确认，按照协议就是 2个字节的ACK和2个字节的block号，  
+	因此使用一个 长度为4的char数组即可，在把包装好的确认包sendto 发送给服务器。
+- 最后一个接收的数据报长度不足固定大小4+512 就说明已经接收到最后一个包了，可以结束连接。
+这里在放一张协议报文格式
+![TFTP报文格式](./传输层相关协议/TFTP报文格式.png)  
+示例详细代码
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define TFTP_PORT 69
+#define BUF_SIZE 516    // 4字节头 + 512字节数据
+
+// TFTP 操作码
+#define RRQ 1
+#define WRQ 2
+#define DATA 3
+#define ACK 4
+#define ERROR 5
+
+// 发送 RRQ 请求
+void Send_RRQ(int sockfd, struct sockaddr_in *server_addr, const char *filename, const char *mode) {
+    char tftp_package[BUF_SIZE] = {0};
+    int idx = 0;
+
+    // Opcode
+    tftp_package[0] = 0;
+    tftp_package[1] = RRQ;
+    idx = 2;
+
+    // Filename
+    strcpy(&tftp_package[idx], filename);
+    idx += strlen(filename) + 1;
+
+    // Mode
+    strcpy(&tftp_package[idx], mode);
+    idx += strlen(mode) + 1;
+
+    // Send RRQ
+    sendto(sockfd, tftp_package, idx, 0, (struct sockaddr *)server_addr, sizeof(*server_addr));
+    printf("Sent RRQ for file: %s\n", filename);
+}
+
+int main(void) {
+    const char *filename = "recv_test.txt";   // 要下载的文件名
+    const char *mode = "octet";               // 二进制模式
+    const char *server_ip = "192.168.1.3";    // TFTP 服务器地址
+
+    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sockfd < 0) {
+        perror("socket");
+        return -1;
+    }
+
+    struct sockaddr_in server_addr, client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    memset(&server_addr, 0, sizeof(server_addr));
+
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(TFTP_PORT);
+    inet_pton(AF_INET, server_ip, &server_addr.sin_addr);
+
+    // 发送RRQ请求
+    Send_RRQ(sockfd, &server_addr, filename, mode);
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp) {
+        perror("fopen");
+        close(sockfd);
+        return -1;
+    }
+
+    uint16_t block_num = 1;
+
+    while (1) {
+        char buf[BUF_SIZE];
+        int n = recvfrom(sockfd, buf, BUF_SIZE, 0, (struct sockaddr *)&client_addr, &client_len);
+        if (n < 0) {
+            perror("recvfrom");
+            break;
+        }
+
+        uint16_t opcode = ntohs(*(uint16_t *)buf);
+
+        if (opcode == DATA) {
+            uint16_t recv_block = ntohs(*(uint16_t *)(buf + 2));
+            if (recv_block == block_num) {
+                // 写入数据
+                fwrite(buf + 4, 1, n - 4, fp);
+
+                // 发送ACK
+                char ack[4];
+                *(uint16_t *)ack = htons(ACK);
+                *(uint16_t *)(ack + 2) = htons(block_num);
+                sendto(sockfd, ack, 4, 0, (struct sockaddr *)&client_addr, client_len);
+
+                block_num++;
+
+                // 如果数据小于 512 字节，则是最后一个包
+                if (n < BUF_SIZE) {
+                    printf("File transfer complete\n");
+                    break;
+                }
+            } else {
+                // 如果是重复数据包，重发ACK
+                char ack[4];
+                *(uint16_t *)ack = htons(ACK);
+                *(uint16_t *)(ack + 2) = htons(block_num - 1);
+                sendto(sockfd, ack, 4, 0, (struct sockaddr *)&client_addr, client_len);
+            }
+        } else if (opcode == ERROR) {
+            printf("Received ERROR packet from server.\n");
+            break;
+        } else {
+            printf("Unexpected packet received. Opcode: %d\n", opcode);
+            break;
+        }
+    }
+
+    fclose(fp);
+    close(sockfd);
+    return 0;
+}
